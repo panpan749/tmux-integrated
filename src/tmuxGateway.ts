@@ -139,6 +139,7 @@ export class TmuxGateway extends EventEmitter {
 
     // True when we are inside a %begin…%end or %begin…%error block.
     private inBlock = false;
+    private blockSuffix = '';
 
     // FIFO of in-flight commands waiting for %begin/%end pairs.
     private pendingQueue: PendingCommand[] = [];
@@ -226,16 +227,34 @@ export class TmuxGateway extends EventEmitter {
      * Returns a Promise that resolves to an array of response-line arrays,
      * one per input command, when all responses have been received.
      */
-    sendCommandList(commands: string[], flags: number = CommandFlags.None): Promise<string[][]> {
+    sendCommandList(
+        commands: string[],
+        flags: number = CommandFlags.None,
+        onComplete?: (responses: string[][]) => void,
+    ): Promise<string[][]> {
         if (commands.length === 0) {
+            onComplete?.([]);
             return Promise.resolve([]);
         }
         if (this.closed) { return Promise.reject(new Error('tmux process exited')); }
 
         const combined = commands.join(' ; ');
+        const responses: string[][] = [];
+        let completed = 0;
         const promises = commands.map(
-            () => new Promise<string[]>((resolve, reject) => {
-                this.pendingQueue.push({ flags, resolve, reject });
+            (_, index) => new Promise<string[]>((resolve, reject) => {
+                this.pendingQueue.push({ flags, reject, resolve: lines => {
+                    responses[index] = lines;
+                    completed++;
+                    try {
+                        // Run before parsing subsequent %output in the same
+                        // read. Promise callbacks would run after those bytes.
+                        if (completed === commands.length) { onComplete?.(responses); }
+                        resolve(lines);
+                    } catch (error) {
+                        reject(error);
+                    }
+                } });
             }),
         );
 
@@ -294,6 +313,13 @@ export class TmuxGateway extends EventEmitter {
     // -----------------------------------------------------------------------
 
     private parseLine(line: Buffer): void {
+        if (this.inBlock) {
+            // Command output is literal, including empty rows, percent signs
+            // and ANSI sequences from capture-pane. Notifications are outside
+            // response blocks; only this block's matching end marker ends it.
+            this.parseControlLine(line.toString('utf8'));
+            return;
+        }
         if (line.length === 0) { return; }
 
         line = stripDcsWrapper(line);
@@ -314,8 +340,13 @@ export class TmuxGateway extends EventEmitter {
     }
 
     private parseControlLine(line: string): void {
+        if (this.inBlock && line !== `%end${this.blockSuffix}` && line !== `%error${this.blockSuffix}`) {
+            this.responseBuffer.push(line);
+            return;
+        }
         if (line.startsWith('%begin')) {
             this.inBlock = true;
+            this.blockSuffix = line.slice('%begin'.length);
             this.responseBuffer = [];
         } else if (line.startsWith('%end')) {
             this.inBlock = false;
@@ -346,13 +377,6 @@ export class TmuxGateway extends EventEmitter {
                 }
             }
             this.responseBuffer = [];
-        } else if (this.inBlock && line.startsWith('%')) {
-            // Asynchronous notifications that arrive while a command block is
-            // in flight must be processed as notifications, not swallowed as
-            // response text.
-            this.parseNotification(line);
-        } else if (this.inBlock) {
-            this.responseBuffer.push(line);
         } else {
             this.parseNotification(line);
         }

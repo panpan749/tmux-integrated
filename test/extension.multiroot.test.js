@@ -70,6 +70,7 @@ for (const restored of [false, true, 'native']) test(`selected folder and sessio
     Uri: { parse: (value) => ({ value }) },
     env: { appRoot: '/mock/vscode', openExternal() {} },
     workspace: {
+      onDidChangeConfiguration: () => new Disposable(),
       workspaceFolders: folders,
       getConfiguration(section) {
         return {

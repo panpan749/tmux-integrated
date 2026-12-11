@@ -21,9 +21,10 @@ import { TmuxControlClient } from './tmuxControlClient';
 import { TmuxTerminal } from './tmuxTerminalProvider';
 import { ManagedSession, ManagedWindow, TmuxWindowStore, validateSessionName } from './tmuxWindowStore';
 import { TmuxTreeProvider } from './tmuxTreeProvider';
+import { ArnoldTreeProvider } from './arnoldTreeProvider';
 import { resolveTerminalDirectory } from './terminalDirectory';
 
-let treeProvider: TmuxTreeProvider | undefined;
+let treeProvider: ArnoldTreeProvider | undefined;
 const sidebarClients = new Map<string, Promise<TmuxControlClient>>();
 const sidebarTerminals = new Map<string, vscode.Terminal>();
 const attachingSessions = new Map<string, Promise<void>>();
@@ -144,6 +145,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export function deactivate(): void {
     disposing = true;
+    treeProvider?.dispose();
     if (autoRestoreTimer) { clearTimeout(autoRestoreTimer); }
     for (const connecting of sidebarClients.values()) {
         void connecting.then(connection => connection.disconnect(), () => {});
@@ -164,6 +166,9 @@ function registerTerminalRenameSync(context: vscode.ExtensionContext): void {
         if (!pty) {
             return null;
         }
+        // Remote panes own their connection and identity in ArnoldTreeProvider.
+        // Do not mix their @window IDs with local terminal reservations.
+        if (pty.isRemote()) { return null; }
 
         const firstSighting = !terminalPtyByTerminal.has(terminal);
         terminalPtyByTerminal.set(terminal, pty);
@@ -323,6 +328,7 @@ function registerCommands(context: vscode.ExtensionContext): void {
 
         vscode.commands.registerCommand('tmux-integrated.reconnectTerminal', async (window?: ManagedWindow) => {
             try {
+                if (!window && await treeProvider?.reconnectActive()) { return; }
                 if (!window?.sessionId) {
                     const terminal = vscode.window.activeTerminal;
                     const pty = terminal && (terminalPtyByTerminal.get(terminal) ?? getTmuxPtyFromTerminal(terminal));
@@ -349,6 +355,7 @@ function registerCommands(context: vscode.ExtensionContext): void {
             const terminal = vscode.window.activeTerminal;
             if (!terminal) { return; }
             const pty = terminalPtyByTerminal.get(terminal) ?? getTmuxPtyFromTerminal(terminal);
+            if (pty?.isRemote()) { return; }
             if (!pty) {
                 vscode.window.showWarningMessage('tmux-integrated: active terminal is not a tmux window.');
                 return;
@@ -374,10 +381,11 @@ function registerCommands(context: vscode.ExtensionContext): void {
 }
 
 function registerSidebar(context: vscode.ExtensionContext): void {
-    treeProvider = new TmuxTreeProvider(windowStore, message => {
+    const local = new TmuxTreeProvider(windowStore, message => {
         view.message = message ? `Cannot list tmux terminals: ${message}` : undefined;
         if (message) { log(message); }
     });
+    treeProvider = new ArnoldTreeProvider(local, log);
     const provider = treeProvider;
     const view = vscode.window.createTreeView('tmux-integrated.terminals', { treeDataProvider: provider });
     provider.setVisible(view.visible);
@@ -387,7 +395,7 @@ function registerSidebar(context: vscode.ExtensionContext): void {
         try { await action(window); refresh(); }
         catch (error) { void vscode.window.showErrorMessage(`tmux-integrated: ${error}`); }
     };
-    context.subscriptions.push(provider, view,
+    context.subscriptions.push(local, provider, view,
         view.onDidChangeVisibility(e => provider.setVisible(e.visible)),
         vscode.commands.registerCommand('tmux-integrated.refreshTerminals', refresh),
         vscode.commands.registerCommand('tmux-integrated.treeAttach', guarded<ManagedWindow>(window => attachManagedWindow(window))),
@@ -464,15 +472,34 @@ async function connectSession(window: ManagedWindow): Promise<TmuxControlClient>
     }
 }
 
-async function optionsForWindow(window: ManagedWindow): Promise<vscode.ExtensionTerminalOptions> {
+async function optionsForWindow(window: ManagedWindow, deferred = false): Promise<vscode.ExtensionTerminalOptions> {
     attachedWindowIds.add(window.windowId);
     try {
-        const connection = await connectSession(window);
-        const pty = new TmuxTerminal(connection, window.directory, collectVscodeEnvVars(), undefined, false, {
+        const target = {
             windowId: window.windowId, paneId: window.paneId, windowIndex: window.windowIndex,
             name: window.sessionName, automaticRename: false,
-        }, {
-            onWindowAttached: () => { treeProvider?.refresh(); },
+        };
+        const prepare = async () => {
+            if (deferred) {
+                const session = await windowStore.findSession({ ...window, windows: [] });
+                if (pty.isOpeningCancelled()) { throw new Error('Tmux connection cancelled'); }
+                attachedWindowIds.delete(window.windowId);
+                Object.assign(window, session.windows[0]);
+                Object.assign(target, { windowId: window.windowId, paneId: window.paneId,
+                    windowIndex: window.windowIndex, name: window.sessionName });
+                attachedWindowIds.add(window.windowId);
+                reservedWindowByPty.set(pty, window.windowId);
+            }
+            return connectSession(window);
+        };
+        const connection = deferred ? prepare : await prepare();
+        const pty: TmuxTerminal = new TmuxTerminal(connection, window.directory, collectVscodeEnvVars(), undefined, false, target, {
+            onWindowAttached: () => {
+                treeProvider?.refresh();
+                if (deferred && vscode.window.activeTerminal === sidebarTerminals.get(window.sessionId)) {
+                    void pty.selectWindow().catch(error => log(String(error)));
+                }
+            },
             onWindowDetached: () => { attachedWindowIds.delete(window.windowId); treeProvider?.refresh(); },
         }, () => disposing, log,
         () => vscode.workspace.getConfiguration('tmux-integrated').get<boolean>('destroyWindowOnClose', false),
@@ -514,11 +541,15 @@ function disposeSessionTabs(sessionId: string): void {
 }
 
 async function attachManagedWindow(window: ManagedWindow, force = false): Promise<void> {
+    const existingTab = sidebarTerminals.get(window.sessionId) ?? [...terminalPtyByTerminal].find(([, pty]) =>
+        sessionIdByPty.get(pty) === window.sessionId)?.[0];
+    existingTab?.show();
+    const existingPty = existingTab && (terminalPtyByTerminal.get(existingTab) ?? getTmuxPtyFromTerminal(existingTab));
+    if (!force && existingPty?.isPreparing()) { return; }
     const inFlight = attachingSessions.get(window.sessionId);
     if (inFlight) { await inFlight; return; }
     const operation = (async () => {
-        const session = await windowStore.findSession({ ...window, windows: [] });
-        const current = session.windows[0];
+        const current = { ...window };
         if (force) {
             log(`User requested reconnect for session ${current.sessionId}`);
             const previous = sidebarClients.get(current.sessionId);
@@ -526,15 +557,13 @@ async function attachManagedWindow(window: ManagedWindow, force = false): Promis
             disposeSessionTabs(current.sessionId);
             if (previous) { await previous.then(connection => connection.disconnect(), () => {}); }
         }
-        // Probe before focusing the old tab. A cached promise or visible tab
-        // does not mean the underlying PTY channel is still responsive.
-        await connectSession(current);
+        if (existingTab && !force) { await connectSession(current); }
         const tab = sidebarTerminals.get(current.sessionId) ?? [...terminalPtyByTerminal].find(([, pty]) =>
             sessionIdByPty.get(pty) === current.sessionId)?.[0];
         if (tab) { tab.show(); return; }
         if (attachedWindowIds.has(current.windowId)) { return; }
         attachedWindowIds.add(current.windowId);
-        const options = await optionsForWindow(current);
+        const options = await optionsForWindow(current, true);
         const terminal = vscode.window.createTerminal(options);
         sidebarTerminals.set(current.sessionId, terminal);
         terminal.show();

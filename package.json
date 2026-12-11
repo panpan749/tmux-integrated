@@ -40,6 +40,35 @@
     },
     "commands": [
       {
+        "command": "tmux-integrated.remoteRename",
+        "title": "Rename",
+        "category": "tmux",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "tmux-integrated.remoteDelete",
+        "title": "Delete",
+        "category": "tmux",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "tmux-integrated.remoteChoosePane",
+        "title": "选择窗口或 Pane",
+        "category": "tmux"
+      },
+      {
+        "command": "tmux-integrated.remoteAttach",
+        "title": "Attach Remote tmux",
+        "category": "tmux",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "tmux-integrated.remoteReconnect",
+        "title": "Reconnect Remote tmux",
+        "category": "tmux",
+        "icon": "$(debug-restart)"
+      },
+      {
         "command": "tmux-integrated.newTerminal",
         "title": "New tmux Terminal",
         "category": "tmux"
@@ -129,6 +158,31 @@
       ],
       "view/item/context": [
         {
+          "command": "tmux-integrated.remoteRename",
+          "when": "view == tmux-integrated.terminals && viewItem == remoteTmuxTarget",
+          "group": "tmux@3"
+        },
+        {
+          "command": "tmux-integrated.remoteDelete",
+          "when": "view == tmux-integrated.terminals && viewItem == remoteTmuxTarget",
+          "group": "tmux@4"
+        },
+        {
+          "command": "tmux-integrated.remoteChoosePane",
+          "when": "view == tmux-integrated.terminals && viewItem == remoteTmuxTarget",
+          "group": "tmux@2"
+        },
+        {
+          "command": "tmux-integrated.remoteAttach",
+          "when": "view == tmux-integrated.terminals && viewItem == remoteTmuxTarget",
+          "group": "tmux@0"
+        },
+        {
+          "command": "tmux-integrated.remoteReconnect",
+          "when": "view == tmux-integrated.terminals && viewItem == remoteTmuxTarget",
+          "group": "tmux@1"
+        },
+        {
           "command": "tmux-integrated.treeAttach",
           "when": "view == tmux-integrated.terminals && viewItem == tmuxWindow",
           "group": "tmux@0"
@@ -156,6 +210,26 @@
       ],
       "commandPalette": [
         {
+          "command": "tmux-integrated.remoteRename",
+          "when": "false"
+        },
+        {
+          "command": "tmux-integrated.remoteDelete",
+          "when": "false"
+        },
+        {
+          "command": "tmux-integrated.remoteChoosePane",
+          "when": "false"
+        },
+        {
+          "command": "tmux-integrated.remoteAttach",
+          "when": "false"
+        },
+        {
+          "command": "tmux-integrated.remoteReconnect",
+          "when": "false"
+        },
+        {
           "command": "tmux-integrated.treeAttach",
           "when": "false"
         },
@@ -180,6 +254,12 @@
     "configuration": {
       "title": "tmux-integrated",
       "properties": {
+        "tmux-integrated.arnoldRoot": {
+          "type": "string",
+          "default": "/mnt/bn/zhuangyichuan/zhangpan/arnold_envs",
+          "scope": "machine",
+          "description": "Shared Arnold checkout on the extension-host machine. Provides remote node discovery and SSH tmux control. Set to an empty string to hide remote machines."
+        },
         "tmux-integrated.sessionName": {
           "type": "string",
           "default": "",

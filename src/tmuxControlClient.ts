@@ -34,6 +34,7 @@ import * as path from 'path';
 
 import { TmuxGateway, CommandFlags } from './tmuxGateway';
 import { tmuxAutomaticRenameIsOn } from './windowTitle';
+import { ControlProcess, spawnControlProcess } from './processTransport';
 
 export type { TmuxPaneOutput, TmuxLayoutChange, TmuxWindowPaneChange } from './tmuxGateway';
 export { CommandFlags } from './tmuxGateway';
@@ -49,6 +50,7 @@ interface IPty {
     resize(cols: number, rows: number): void;
     kill(signal?: string): void;
     pid: number;
+    diagnostic?: () => string;
 }
 
 type NodePtyModule = {
@@ -79,6 +81,19 @@ export interface TmuxWindow {
 export interface TmuxPaneCursor {
     x: number;
     y: number;
+}
+
+export interface TmuxPaneSnapshot {
+    content: string;
+    cursor: TmuxPaneCursor;
+    scrollTop: number;
+    scrollBottom: number;
+    alternateScreen: boolean;
+    cursorVisible: boolean;
+    wrap: boolean;
+    insert: boolean;
+    applicationCursor: boolean;
+    applicationKeypad: boolean;
 }
 
 export class TmuxControlClient extends EventEmitter {
@@ -274,7 +289,7 @@ export class TmuxControlClient extends EventEmitter {
      * Spawn tmux -CC inside a real PTY using node-pty (bundled with VS Code).
      * This gives tmux the tty it requires without any external dependency.
      */
-    connect(options?: { startDirectory?: string; attachOnly?: boolean }): Promise<void> {
+    connect(options?: { startDirectory?: string; attachOnly?: boolean; controlProcess?: ControlProcess }): Promise<void> {
         return new Promise((resolve, reject) => {
             const tmuxArgs = options?.attachOnly ? [
                 '-CC', 'attach-session', '-t', this.sessionName,
@@ -291,9 +306,9 @@ export class TmuxControlClient extends EventEmitter {
                 tmuxArgs.push('-c', options.startDirectory);
             }
 
-            const nodePty = this.requireNodePty();
-
-            const controlPty = nodePty.spawn(this.tmuxBinaryPath, tmuxArgs, {
+            const controlPty: IPty = options?.controlProcess
+                ? spawnControlProcess(options.controlProcess)
+                : this.requireNodePty().spawn(this.tmuxBinaryPath, tmuxArgs, {
                 name: 'xterm-256color',
                 cols: 220,
                 rows: 50,
@@ -356,6 +371,10 @@ export class TmuxControlClient extends EventEmitter {
             // On PTY exit, drain pending commands and signal disconnection.
             controlPty.onExit(({ exitCode }) => {
                 if (this.pty !== controlPty) { return; }
+                if (!this._connected) {
+                    this.emit('_ready-error', new Error(controlPty.diagnostic?.()
+                        || `Tmux control process exited before connecting (${exitCode})`));
+                }
                 this._connected = false;
                 gw.drainOnExit();
                 this.emit('tmux-exit', exitCode);
@@ -363,6 +382,7 @@ export class TmuxControlClient extends EventEmitter {
             });
 
             const onReady = () => {
+                this.removeListener('_ready-error', onReadyError);
                 this._connected = true;
                 resolve();
             };
@@ -399,9 +419,10 @@ export class TmuxControlClient extends EventEmitter {
                 this.removeListener('_ready', onReady);
                 this.removeListener('_ready-error', onReadyError);
                 if (!this._connected) {
-                    reject(new Error('Timed out waiting for tmux control mode handshake'));
+                    reject(new Error(controlPty.diagnostic?.() || 'Timed out waiting for tmux control mode handshake'));
+                    this.disconnect();
                 }
-            }, 10_000);
+            }, options?.controlProcess?.timeoutMs ?? 10_000);
 
             const clearReadyTimer = () => clearTimeout(timer);
             this.once('_ready', clearReadyTimer);
@@ -437,11 +458,15 @@ export class TmuxControlClient extends EventEmitter {
      * Returns a Promise that resolves to an array of response-line arrays,
      * one per input command.
      */
-    sendCommandList(commands: string[], flags: number = CommandFlags.None): Promise<string[][]> {
+    sendCommandList(
+        commands: string[],
+        flags: number = CommandFlags.None,
+        onComplete?: (responses: string[][]) => void,
+    ): Promise<string[][]> {
         if (!this.gateway) {
             return Promise.reject(new Error('Not connected to tmux'));
         }
-        return this.gateway.sendCommandList(commands, flags);
+        return this.gateway.sendCommandList(commands, flags, onComplete);
     }
 
     /** Create a new window in the current session. Returns its window and pane IDs. */
@@ -608,6 +633,30 @@ export class TmuxControlClient extends EventEmitter {
         };
     }
 
+    /** Restore the snapshot at its wire boundary, before any newer pane output. */
+    async capturePaneSnapshot(paneId: string, restore: (snapshot: TmuxPaneSnapshot) => void): Promise<void> {
+        const fields = [
+            'cursor_x', 'cursor_y', 'scroll_region_upper', 'scroll_region_lower',
+            'alternate_on', 'cursor_flag', 'wrap_flag', 'insert_flag',
+            'keypad_cursor_flag', 'keypad_flag',
+        ];
+        await this.sendCommandList([
+            `capture-pane -p -e -t ${paneId} -S -`,
+            `display-message -p -t ${paneId} "${fields.map(field => `#{${field}}`).join(' ')}"`,
+        ], CommandFlags.None, responses => {
+            const values = (responses[1][0] ?? '').split(' ').map(value => Number.parseInt(value, 10));
+            if (values.length !== fields.length || values.some(value => !Number.isInteger(value) || value < 0)) {
+                throw new Error('Invalid tmux pane snapshot state');
+            }
+            const [x, y, scrollTop, scrollBottom, alternate, cursor, wrap, insert, appCursor, appKeypad] = values;
+            restore({
+                content: responses[0].join('\n'), cursor: { x, y }, scrollTop, scrollBottom,
+                alternateScreen: alternate === 1, cursorVisible: cursor === 1, wrap: wrap === 1,
+                insert: insert === 1, applicationCursor: appCursor === 1, applicationKeypad: appKeypad === 1,
+            });
+        });
+    }
+
     /**
      * Update environment variables in the session so that new windows inherit
      * them (e.g. VSCODE_IPC_HOOK_CLI for the `code` CLI command).
@@ -654,6 +703,7 @@ export class TmuxControlClient extends EventEmitter {
         this.pty = null;
         this.gateway = null;
         this._connected = false;
+        this.emit('_ready-error', new Error('Tmux control connection was closed'));
         // Immediately reject callers waiting on a dead channel. Do not wait
         // for an onExit callback which may arrive late or never arrive.
         gateway?.drainOnExit();

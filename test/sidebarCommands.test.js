@@ -8,7 +8,10 @@ const opened = [];
 const connections = [];
 const errors = [];
 const operations = [];
-let closeListener, selection, input;
+let selection, input;
+let lookupGate;
+const closeListeners = new Set();
+const closeListener = terminal => { for (const listener of closeListeners) listener(terminal); };
 const window = { sessionId: '$9', sessionName: 'another-project', windowId: '@8', paneId: '%4',
   windowIndex: 1, name: 'build', directory: '/other/project', automaticRename: false };
 const disposable = () => ({ dispose() {} });
@@ -24,6 +27,17 @@ class Client extends events.EventEmitter {
   async checkHealth() { return this.healthy; }
   setVersion() {}
   async updateEnvironment() {}
+  isConnected() { return this.healthy; }
+  async sendCommand() { return []; }
+  async sendCommandList() { return []; }
+  async capturePane() { return ''; }
+  async capturePaneSnapshot(_pane, restore) {
+    restore({ content: '', cursor: { x: 0, y: 0 }, scrollTop: 0, scrollBottom: 23,
+      cursorVisible: true, wrap: true });
+  }
+  async getPaneCursor() { return { x: 0, y: 0 }; }
+  async resizeWindowForClient() {}
+  removePaneDecoder() {}
   disconnect() { this.disconnected = true; }
 }
 const vscode = {
@@ -32,6 +46,7 @@ const vscode = {
   StatusBarAlignment: { Left: 1 },
   env: { appRoot: '/mock' },
   workspace: {
+    onDidChangeConfiguration: disposable,
     getConfiguration: () => ({ get: (key, fallback) => key === 'autoConnect' ? false : fallback }),
   },
   window: {
@@ -41,11 +56,11 @@ const vscode = {
     createTreeView: () => ({ ...disposable(), visible: false, onDidChangeVisibility: disposable }),
     registerTerminalProfileProvider: disposable,
     onDidOpenTerminal: disposable,
-    onDidCloseTerminal: callback => { closeListener = callback; return disposable(); },
+    onDidCloseTerminal: callback => { closeListeners.add(callback); return { dispose: () => closeListeners.delete(callback) }; },
     onDidChangeActiveTerminal: disposable,
     createTerminal: options => {
       const terminal = { creationOptions: options, name: options.name, shown: 0,
-        show() { this.shown++; },
+        show() { this.shown++; this.opening ??= options.pty.open(undefined); },
         dispose() { this.disposed = true; options.pty.close(); options.pty.noteTerminalExitReason(4); closeListener(this); } };
       opened.push(terminal);
       return terminal;
@@ -65,7 +80,7 @@ Module._load = function(request, parent, isMain) {
     TmuxWindowStore: class {
       async list() { return [window]; }
       async find(value) { return value; }
-      async findSession(value) { return { ...value, windows: [window] }; }
+      async findSession(value) { await lookupGate; return { ...value, windows: [window] }; }
       async create(directory) { operations.push(['create', directory]); return { ...window, sessionId: '$10', windowId: '@10', directory }; }
       async renameSession(value, name) { operations.push(['rename-session', value.sessionId, name]); }
       async deleteSession(value) { operations.push(['delete-session', value.sessionId]); }
@@ -82,7 +97,10 @@ test('sidebar commands attach across sessions once, rename, confirm delete and r
   const subscriptions = [];
   await extension.activate({ extensionPath: '/extension', globalStorageUri: { fsPath: '/storage' }, subscriptions });
   try {
-    const attach = commands.get('tmux-integrated.treeAttach');
+    const attach = async target => {
+      await commands.get('tmux-integrated.treeAttach')(target);
+      await Promise.all(opened.map(terminal => terminal.opening));
+    };
     await Promise.all([attach(window), attach(window)]);
     assert.equal(connections.length, 1);
     assert.equal(connections[0].sessionId, '$9');
@@ -156,4 +174,33 @@ test('sidebar commands attach across sessions once, rename, confirm delete and r
       assert.deepEqual(errors, []);
     } finally { fs.rmSync(directory, { recursive: true }); }
   } finally { subscriptions.forEach(d => d.dispose()); }
+});
+
+test('local click opens its terminal before lookup and cancellation prevents a late connection', async () => {
+  extension.deactivate();
+  const subscriptions = [];
+  await extension.activate({ extensionPath: '/extension', globalStorageUri: { fsPath: '/storage' }, subscriptions });
+  let release;
+  lookupGate = new Promise(resolve => { release = resolve; });
+  const before = connections.length;
+  try {
+    await commands.get('tmux-integrated.treeAttach')(window);
+    const terminal = opened.at(-1);
+    assert.ok(terminal.shown > 0);
+    assert.equal(connections.length, before, 'lookup has not finished when the terminal appears');
+    terminal.dispose();
+    release();
+    await terminal.opening;
+    assert.equal(connections.length, before, 'closing cancels the pending connection');
+    lookupGate = undefined;
+    await commands.get('tmux-integrated.treeAttach')(window);
+    await opened.at(-1).opening;
+    assert.equal(connections.length, before + 1);
+    assert.equal(opened.at(-1).creationOptions.pty.getAttachedTmuxWindowId(), '@8');
+  } finally {
+    release();
+    lookupGate = undefined;
+    extension.deactivate();
+    subscriptions.forEach(d => d.dispose());
+  }
 });

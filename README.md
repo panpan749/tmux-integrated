@@ -40,6 +40,83 @@ processes still alive.
 - **Status bar item** — shows the active session name; click to pick an
   existing window.
 
+## Arnold remote machines
+
+The sidebar includes **远程集群** when `tmux-integrated.arnoldRoot` points to an
+Arnold checkout. For this shared `/mnt/bn` deployment the default is
+`/mnt/bn/zhuangyichuan/zhangpan/arnold_envs`. Set it to an empty string to hide
+remote machines, or change it in the extension host's machine settings for
+another installation.
+
+The tree is **远程集群 → 机器1-1 → directory → session**. A machine label combines
+its cluster and worker numbers, and only machines with tmux sessions appear.
+Directories follow the local sidebar policy: the managed creation directory
+when available, otherwise the active pane's current directory. Click a session
+to open its active window/pane. Use **选择窗口或 Pane** in its context menu to
+select another window or pane without adding more tree levels.
+The session context menu also includes **Rename** and **Delete**. Rename updates
+the remote session, sidebar and attached tab titles. Delete asks for confirmation
+and terminates the entire selected session, including all its windows/processes.
+Other machines' sessions are unaffected, even when their tmux IDs are identical.
+Each pane gets its own integrated terminal, rather than reproducing tmux's
+split layout inside one tab. **Reconnect Remote tmux** recreates the connection;
+the existing **Reconnect tmux Terminal** command also works for an active
+remote tab. Closing a remote tab always disconnects without destroying its
+session, regardless of the local `destroyWindowOnClose` setting.
+
+ARC now owns event-driven tmux publication on each formal node. Additive tmux
+hooks notify ARC when sessions/windows/panes change; local inotify discovers
+the first default server. ARC atomically writes the shared
+`<state_dir>/.agent/control/nodes/<node_id>/tmux.json`, then pushes the same
+snapshot through a private local socket and the existing SSH connection.
+The extension renders those unsolicited updates without issuing periodic tmux
+inventory requests. Shared storage is the recoverable state; cross-machine
+filesystem notifications are not assumed to work.
+
+Node discovery and subscription reconnection retain the existing 3-second
+sidebar cadence and ARC's heartbeat/lease policy. That timer does not query
+tmux windows. Hidden sidebars close subscriptions, while active terminals remain
+connected. Resubscribing receives the current full snapshot. Directory metadata
+is sampled with tmux events; a shell-only `cd` has no native tmux change hook.
+
+Tree expansion reads cached data immediately. Inventories update independently,
+so a slow machine does not block healthy results. Confirmed empty inventories
+hide a machine; query failure preserves the last successful result with a stale
+label, and machines without a prior result show a query-error message. Initial
+SSH establishment still takes time; subsequent events reuse the connection.
+Clicking a remote session immediately opens a terminal showing connection and
+identity-check progress. Input is enabled only after validation. Repeated clicks
+focus the same pending tab; closing it cancels SSH startup without deleting the
+session. Connection errors stay visible in the terminal and also produce a
+notification. Click the session again or use Reconnect to retry after resolving
+the error. The handshake timeout still comes from ARC's startup timeout.
+ARC and the existing SSH `run_as` account must be the same terminal user.
+Only that user's default tmux server is listed.
+Missing tmux, SSH failure, stale node identity, and incompatible protocol errors
+appear in the remote branch. A server restart is discovered on the next successful
+refresh; existing targets still reject changed server identities.
+
+The extension calls `node/agent.sh` directly, so it does not depend on interactive
+shell functions such as `arc` or `sshnode`. Arnold owns SSH credentials and
+node resolution. Both machines must see the updated shared checkout, have the
+existing ARC Python dependencies, and support the existing SSH login route.
+This upgrade requires **`arc reload` once on the formal nodes**, then installing
+the new VSIX and reloading VS Code. Old Agents show an explicit upgrade message;
+the plugin does not silently fall back to 3-second tmux scans. The publisher is
+part of ARC; no new TCP port or separate background service is installed.
+
+Remote attachment uses `tmux -C` over SSH pipes; only the target needs tmux.
+It does not copy the debugging machine's VS Code IPC/askpass environment into
+the remote session. Opening remote files via `code` is not provided by this
+bridge. Remote session creation and automatic restoration on editor startup
+are not part of this integration.
+
+After a source update, install the newly packaged VSIX on the debugging machine
+and run **Developer: Reload Window**. Reloading alone does not replace an
+already-installed extension's compiled code.
+
+See [the v1 protocol](doc/ARNOLD_TMUX_PROTOCOL.md) for the integration contract.
+
 ## Requirements
 
 - tmux ≥ 2.1 on the machine where your terminal runs (3.x recommended for

@@ -79,3 +79,22 @@ test('listing failure is reported and clears after recovery', async () => {
   assert.equal(errors.at(-1), undefined);
   provider.dispose();
 });
+
+test('event subscription disables periodic local inventory scans', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let calls = 0;
+  const provider = new TmuxTreeProvider({ list: async () => { calls++; return []; } }, () => {});
+  try {
+    provider.setVisible(true);
+    provider.setEventDriven(true);
+    await provider.getChildren();
+    const before = calls;
+    t.mock.timers.tick(12000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, before);
+    provider.setEventDriven(false);
+    t.mock.timers.tick(3000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(calls > before, 'subscription failure retains compatibility refresh');
+  } finally { provider.dispose(); }
+});

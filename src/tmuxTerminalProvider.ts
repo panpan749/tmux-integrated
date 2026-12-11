@@ -177,7 +177,7 @@ const TITLE_VERIFY_DELAYS_MS = [750, 2500];
 export class TmuxTerminal implements vscode.Pseudoterminal {
     private preserveOnClose = false;
     private sessionRenamedListener: (() => void) | undefined;
-    private readonly writeEmitter = new vscode.EventEmitter<string>();
+    protected readonly writeEmitter = new vscode.EventEmitter<string>();
     private readonly closeEmitter = new vscode.EventEmitter<number | void>();
     private readonly nameEmitter = new vscode.EventEmitter<string>();
 
@@ -257,9 +257,13 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
 
     /** When true (the `showAutomaticRename` setting), the tab tracks tmux's automatic window names. */
     private readonly showAutomaticRename: boolean;
+    private client!: TmuxControlClient;
+    private prepareClient: (() => Promise<TmuxControlClient>) | undefined;
+    private openingCancelled = false;
+    private preparingDimensions: vscode.TerminalDimensions | undefined;
 
     constructor(
-        private readonly client: TmuxControlClient,
+        client: TmuxControlClient | (() => Promise<TmuxControlClient>),
         private readonly startDirectory: string | undefined,
         private readonly extraEnv: Record<string, string>,
         private readonly shell: string | undefined,
@@ -280,7 +284,10 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
         log?: (message: string) => void,
         private readonly destroyWindowOnClose: () => boolean = () => false,
         private readonly sessionTerminal?: { rename: (name: string) => Promise<void>; destroy: () => Promise<void> },
+        private remoteTitle?: string,
     ) {
+        if (typeof client === 'function') { this.prepareClient = client; }
+        else { this.client = client; }
         this.showAutomaticRename = showAutomaticRename ?? false;
         this.existingWindow = existingWindow ?? null;
         this.isDeactivating = isDeactivating ?? (() => false);
@@ -291,6 +298,9 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
         // user rename (see TabTitleSync.classifyTerminalName).
         this.titleSync.noteKnownTitle(this.getInitialTabName());
     }
+
+    isPreparing(): boolean { return this.prepareClient !== undefined; }
+    isOpeningCancelled(): boolean { return this.openingCancelled; }
 
     async selectWindow(): Promise<void> {
         if (this.windowId && this.client.isConnected()) {
@@ -309,6 +319,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      * matches on it to associate freshly-opened terminals with pending ptys.
      */
     getInitialTabName(): string {
+        if (this.remoteTitle) { return this.remoteTitle; }
         if (this.sessionTerminal && this.existingWindow?.name) { return this.existingWindow.name; }
         return this.existingWindow?.windowIndex !== undefined
             ? `tmux:${this.existingWindow.windowIndex}`
@@ -326,6 +337,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      * no loop risk since both sides are updated in one place.
      */
     async renameWindow(newName: string): Promise<void> {
+        if (this.remoteTitle) { return; }
         const name = this.normalizeTabLabel(newName);
         if (!name || !this.windowId || !this.client.isConnected()) {
             return;
@@ -340,6 +352,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      * so the echoed `%window-renamed` event is suppressed.
      */
     async syncNameToTmux(newName: string): Promise<void> {
+        if (this.remoteTitle) { return; }
         const name = this.normalizeTabLabel(newName);
         if (!name || !this.windowId || !this.client.isConnected()) {
             return;
@@ -359,6 +372,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      * the user typed before the new title had round-tripped.
      */
     maybeSyncNameFromVsCode(terminalName: string): void {
+        if (this.remoteTitle) { return; }
         if (this.titleSync.classifyTerminalName(terminalName) === 'user-rename') {
             void this.syncNameToTmux(terminalName).catch(err => {
                 this.log(`rename failed: ${err}`);
@@ -375,6 +389,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      * showAutomaticRename mode, where the tab actually tracks those names.
      */
     async resetToAutomaticRename(): Promise<void> {
+        if (this.remoteTitle) { return; }
         if (!this.windowId || !this.client.isConnected()) {
             return;
         }
@@ -389,6 +404,14 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
      */
     setOnInputCallback(cb: () => void): void {
         this.onInputCallback = cb;
+    }
+
+    isRemote(): boolean { return this.remoteTitle !== undefined; }
+
+    updateRemoteTitle(title: string): void {
+        if (!this.isRemote() || this.remoteTitle === title) { return; }
+        this.remoteTitle = title;
+        this.emitTitle(title);
     }
 
     /** See `terminalNameProvider` field.  Called from the same wiring as `setOnInputCallback`. */
@@ -425,6 +448,14 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
 
     async open(initialDimensions: vscode.TerminalDimensions | undefined): Promise<void> {
         try {
+            if (this.prepareClient) {
+                this.writeEmitter.fire('正在连接 tmux…\r\n');
+                this.client = await this.prepareClient();
+                this.prepareClient = undefined;
+                if (this.openingCancelled) { return; }
+                initialDimensions = this.preparingDimensions ?? initialDimensions;
+                this.writeEmitter.fire('\x1b[2J\x1b[H');
+            }
             this.log(`open() called: existingWindow=${JSON.stringify(this.existingWindow)}, dims=${initialDimensions?.columns}x${initialDimensions?.rows}, shell=${this.shell}, clientConnected=${this.client.isConnected()}`);
             let targetWindow: { windowId: string; paneId: string; windowIndex?: number; name?: string; automaticRename?: boolean };
             if (this.existingWindow) {
@@ -474,7 +505,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
             // list-windows metadata, so waiting for the commands below only
             // widens the window in which VS Code can lose the title (see
             // TITLE_VERIFY_DELAYS_MS) and leave the tab reading `tmux:<n>`.
-            const knownName = (this.existingWindow?.name ?? targetWindow.name ?? '').trim();
+            const knownName = this.remoteTitle ?? (this.existingWindow?.name ?? targetWindow.name ?? '').trim();
             if (knownName) {
                 this.emitTitle(pickTerminalTabTitle(
                     knownName,
@@ -487,9 +518,11 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
             // Register event listeners BEFORE any async operations so that
             // notifications arriving during awaits are not lost.
 
-            // Forward pane output to the VS Code terminal renderer.
+            // Existing panes are restored from a snapshot first. Output before
+            // that snapshot is already represented in its cells and history.
+            let restoring = this.existingWindow !== null;
             this.outputListener = ({ paneId: id, data }: TmuxPaneOutput) => {
-                if (id === this.paneId) {
+                if (id === this.paneId && !restoring) {
                     this.writeEmitter.fire(this.normalizeTerminalOutput(data));
                 }
             };
@@ -507,7 +540,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
             this.client.on('window-close', this.windowCloseListener);
 
             this.windowRenamedListener = (payload) => {
-                if (this.sessionTerminal || !payload || payload.windowId !== this.windowId) {
+                if (this.remoteTitle || this.sessionTerminal || !payload || payload.windowId !== this.windowId) {
                     return;
                 }
                 const name = (payload.name ?? '').trim();
@@ -551,7 +584,9 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
             this.client.on('tmux-exit', this.tmuxExitListener);
 
             try {
-                if (this.sessionTerminal) {
+                if (this.remoteTitle) {
+                    this.emitTitle(this.remoteTitle);
+                } else if (this.sessionTerminal) {
                     await this.refreshSessionTitle();
                 } else {
                     // Decide whether tmux is currently auto-renaming this
@@ -644,20 +679,28 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
 
 
             if (this.existingWindow) {
-                // Seed the renderer with the full scrollback + visible pane
-                // contents so the user can scroll up through prior history.
-                const snapshot = await this.client.capturePane(paneId, {
-                    includeEscapeSequences: true,
-                    startLine: '-',
+                await this.client.capturePaneSnapshot(paneId, snapshot => {
+                    if (this.openingCancelled || this.windowClosedByTmux) { return; }
+                    // Reset before replay so connection-time attributes cannot
+                    // tint captured text or blank rows. Preserve every row.
+                    let output = '\x1b[0m\x1b[r\x1b[?6l\x1b[?7h\x1b[4l';
+                    if (snapshot.alternateScreen) { output += '\x1b[?1049h'; }
+                    output += '\x1b[2J\x1b[H' + snapshot.content.replace(/\n/g, '\r\n') + '\x1b[0m';
+                    output += `\x1b[${snapshot.scrollTop + 1};${snapshot.scrollBottom + 1}r`;
+                    output += `\x1b[${snapshot.cursor.y + 1};${snapshot.cursor.x + 1}H`;
+                    output += snapshot.cursorVisible ? '\x1b[?25h' : '\x1b[?25l';
+                    output += snapshot.wrap ? '\x1b[?7h' : '\x1b[?7l';
+                    output += snapshot.insert ? '\x1b[4h' : '\x1b[4l';
+                    output += snapshot.applicationCursor ? '\x1b[?1h' : '\x1b[?1l';
+                    output += snapshot.applicationKeypad ? '\x1b=' : '\x1b>';
+                    this.lastCharWasCR = false;
+                    this.writeEmitter.fire(output);
+                    restoring = false;
                 });
-                const cursor = await this.client.getPaneCursor(paneId);
-                if (snapshot) {
-                    this.writeEmitter.fire(snapshot.replace(/\n/g, '\r\n'));
-                }
-                this.writeEmitter.fire(`\x1b[${cursor.y + 1};${cursor.x + 1}H`);
             }
 
         } catch (err) {
+            if (this.openingCancelled) { return; }
             this.log(`open() ERROR: ${err}`);
             if (this.existingWindow?.windowId) {
                 this.lifecycleHooks.onWindowAttachFailed?.(this.existingWindow.windowId);
@@ -689,6 +732,7 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
     }
 
     setDimensions(dimensions: vscode.TerminalDimensions): void {
+        if (this.prepareClient) { this.preparingDimensions = dimensions; }
         if (this.windowId) {
             // Debounce rapid resize events (e.g. during window drag) to avoid
             // flooding tmux with resize commands.
@@ -707,11 +751,13 @@ export class TmuxTerminal implements vscode.Pseudoterminal {
 
     /** Dispose the local tab for repair without applying the user's destructive close setting. */
     prepareForReconnect(): void {
+        this.openingCancelled = true;
         this.preserveOnClose = true;
         this.cleanup();
     }
 
     close(): void {
+        this.openingCancelled = true;
         // Capture state before cleanup clears listeners.
         const windowId = this.windowId;
         this.cleanup();

@@ -4,6 +4,7 @@ import { ManagedWindow, TmuxWindowStore } from './tmuxWindowStore';
 
 type DirectoryNode = { directory: string; windows: ManagedWindow[] };
 export type TmuxTreeNode = DirectoryNode | ManagedWindow;
+export const TREE_REFRESH_INTERVAL_MS = 3000;
 
 export class TmuxTreeProvider implements vscode.TreeDataProvider<TmuxTreeNode>, vscode.Disposable {
     private readonly changed = new vscode.EventEmitter<TmuxTreeNode | undefined>();
@@ -11,18 +12,28 @@ export class TmuxTreeProvider implements vscode.TreeDataProvider<TmuxTreeNode>, 
     private timer: ReturnType<typeof setInterval> | undefined;
     private fingerprint = '';
     private loading: Promise<ManagedWindow[]> | undefined;
+    private visible = false;
+    private eventDriven = false;
 
     constructor(private readonly store: TmuxWindowStore, private readonly reportError: (message: string | undefined) => void) {}
 
     refresh(): void { this.changed.fire(undefined); }
 
     setVisible(visible: boolean): void {
+        this.visible = visible;
         if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
         if (visible) {
             this.refresh();
-            // Poll only while visible: captures changes from other VS Code/tmux clients too.
-            this.timer = setInterval(() => { void this.checkForChanges(); }, 3000);
+            if (!this.eventDriven) {
+                this.timer = setInterval(() => { void this.checkForChanges(); }, TREE_REFRESH_INTERVAL_MS);
+            }
         }
+    }
+
+    setEventDriven(enabled: boolean): void {
+        if (this.eventDriven === enabled) { return; }
+        this.eventDriven = enabled;
+        this.setVisible(this.visible);
     }
 
     private async load(): Promise<ManagedWindow[]> {

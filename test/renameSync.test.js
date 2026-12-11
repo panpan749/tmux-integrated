@@ -107,6 +107,11 @@ class FakeTmuxClient extends events.EventEmitter {
     return '';
   }
 
+  async capturePaneSnapshot(_pane, restore) {
+    restore({ content: '', cursor: { x: 0, y: 0 }, scrollTop: 0, scrollBottom: 23,
+      cursorVisible: true, wrap: true });
+  }
+
   async getPaneCursor() {
     return { x: 0, y: 0 };
   }

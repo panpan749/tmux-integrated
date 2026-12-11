@@ -71,3 +71,33 @@ test('disconnect drops queued startup writes as well as rejecting pending respon
   await assert.rejects(gateway.sendCommandList(['list-windows']), /exited/);
   assert.deepEqual(writes, [], 'queued input must not be sent after disposal');
 });
+
+test('capture responses preserve blank rows, percent-prefixed text and OSC terminators', async () => {
+  const gateway = new TmuxGateway();
+  gateway.setWriter(() => {});
+  gateway.ingest('%session-changed $1 test\n');
+  const output = [];
+  gateway.on('output', value => output.push(value));
+  const capture = gateway.sendCommand('capture-pane -p -e');
+  const rows = ['', 'header', '', '%output %1 literal', '%end 2 8 1',
+    '\x1b]8;;https://example.com\x1b\\', 'body', '', ''];
+  const wire = `%begin 2 7 1\n${rows.join('\n')}\n%end 2 7 1\n%output %1 live\n`;
+  // Fragmented transport must not change row boundaries.
+  for (let i = 0; i < wire.length; i += 7) { gateway.ingest(wire.slice(i, i + 7)); }
+  assert.deepEqual(await capture, rows);
+  assert.deepEqual(output, [{ paneId: '%1', data: 'live' }]);
+});
+
+test('snapshot completion runs before newer output in the same transport packet', async () => {
+  const gateway = new TmuxGateway();
+  gateway.setWriter(() => {});
+  gateway.ingest('%session-changed $1 test\n');
+  const order = [];
+  gateway.on('output', value => order.push(value.data));
+  const commands = gateway.sendCommandList(['capture-pane -p', 'display-message -p state'], 0,
+    responses => order.push(responses));
+  gateway.ingest('%output %1 old\n%begin 2 7 1\nheader\n\nbody\n%end 2 7 1\n'
+    + '%begin 2 8 1\nstate\n%end 2 8 1\n%output %1 new\n');
+  await commands;
+  assert.deepEqual(order, ['old', [['header', '', 'body'], ['state']], 'new']);
+});
